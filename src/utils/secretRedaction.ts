@@ -11,8 +11,10 @@ import type { RelayResult, RelayTransport } from '../relay/types.js';
  * structure, URL hosts and most paths, and IDs stay readable.
  *
  * It fails closed: a value is masked when its name merely looks like a secret
- * (key, token, secret, password, auth, signature, credential, cookie...), and
- * everything nested under such a name is masked too. A false positive costs
+ * (key, token, secret, password, auth, signature, credential, cookie, or a
+ * name ending in pass, pin, otp, sid, jwt, session or cred), in JSON, YAML,
+ * one-line text and the text of XML elements; in JSON, YAML and one-line
+ * text everything nested under such a name is masked too. A false positive costs
  * readability; a false negative leaks a credential. Known limits: a secret
  * written as an unquoted value that itself contains spaces or `,;&` in the
  * middle of a line is masked only up to that delimiter, and secrets carried in
@@ -30,9 +32,13 @@ const SECRET_NAMES = new Set([
   'sig', 'pass', 'passcode', 'pw', 'pin', 'otp', 'session', 'sid', 'jwt', 'creds',
 ]);
 /** Substrings that always mark a secret, checked before the descriptor exemption. */
-const ALWAYS_SECRET = /sessionid|sessid/;
+const ALWAYS_SECRET = /sessionid|sessid|sid$/; // `sid$` here, not in SECRET_SUFFIX: the descriptor `id` would exempt it first
 /** Words that mark a name as a secret wherever they appear in it. */
-const SECRET_WORDS = /token|secret|passw|passphrase|pwd|credential|signature|cookie|apikey|privatekey|accesskey|signingkey|hmac|bearer|auth/;
+const SECRET_WORDS = /token|secret|passw|passphrase|pwd|psw|pswd|credential|signature|cookie|apikey|privatekey|accesskey|signingkey|hmac|bearer|auth/;
+/** Short credential words that mark a secret at the end of a name: `smtp_pass`, `userPin`, `dbCred`. */
+const SECRET_SUFFIX = /(?:pass|psw|pswd|pin|otp|jwt|session|creds?)$/; // `sid` is in ALWAYS_SECRET
+/** Ordinary words that happen to end in one of those. */
+const BENIGN_SUFFIX_WORDS = /(?:bypass|compass|overpass|surpass|trespass|spin|hairpin)$/;
 /** Names that describe a secret (its type, URL, id, label...) rather than hold one. */
 const DESCRIPTOR_SUFFIX = /(?:type|method|mode|scheme|url|uri|endpoint|enabled|required|expiry|expires|expiresat|expiresin|ttl|length|count|label|name|description|location|field|id)$/;
 /** Names ending in "key" that are ordinary data, not credentials. */
@@ -47,8 +53,11 @@ const PAIR_NAME_PROPS = new Set([
 ]);
 /** Properties that hold the value in such a pair. */
 const PAIR_VALUE_PROPS = new Set(['value', 'headervalue', 'val']);
-/** A property whose children are header names: `headers`, `requestHeaders`, `header`. */
-const HEADERS_PROP = /headers?$/i;
+/** Single-word standard header names a bare `key` may hold as a pair's name. */
+const SINGLE_WORD_HEADERS = new Set([
+  'authorization', 'cookie', 'accept', 'host', 'origin', 'referer', 'connection', 'range', 'expect',
+  'from', 'via', 'warning', 'date', 'pragma', 'upgrade',
+]);
 
 /** Lower-case letters and digits only; "author" is dropped so it is not read as "auth" ("authorization" stays). */
 function normalizeName(name: string): string {
@@ -66,7 +75,7 @@ export function isSecretName(name: string, context: NameContext = 'property'): b
   if (!n) return false;
   if (SECRET_NAMES.has(n) || ALWAYS_SECRET.test(n)) return true;
   if (DESCRIPTOR_SUFFIX.test(n)) return false;
-  if (SECRET_WORDS.test(n)) return true;
+  if (SECRET_WORDS.test(n) || (SECRET_SUFFIX.test(n) && !BENIGN_SUFFIX_WORDS.test(n))) return true;
   if (BENIGN_KEY_NAMES.has(n)) return false;
   return context === 'property' ? n.endsWith('key') : n.includes('key');
 }
@@ -85,9 +94,28 @@ function isPairValueProp(name: string): boolean {
   return PAIR_VALUE_PROPS.has(normalizeName(name));
 }
 
-/** A header or field name such as `X-API-Key` or `Content-Type`: letters and separators, no digits. */
-function looksLikeName(value: string): boolean {
-  return value.length <= 64 && /^[A-Za-z]+(?:[-_ ][A-Za-z]+)*$/.test(value);
+/**
+ * True when a pair's name values (its `key`, `name`, `label`... properties)
+ * mark it as a secret header: any one of them is a secret header name,
+ * whatever order the properties come in. The object, inline and line forms
+ * all use this rule.
+ */
+function isSecretHeaderPair(names: Iterable<string>): boolean {
+  for (const name of names) {
+    if (isSecretName(name.trim(), 'header')) return true;
+  }
+  return false;
+}
+
+/** A property whose children are header names: `headers`, `requestHeaders`, `header`. */
+function isHeadersProp(name: string): boolean {
+  return /headers?$/.test(normalizeName(name));
+}
+
+/** A header name such as `X-API-Key`, `Content-Type` or `Authorization`, as a bare `key` holds in a pair. */
+function looksLikeHeaderName(value: string): boolean {
+  return value.length <= 64
+    && (/^[A-Za-z]+(?:-[A-Za-z]+)+$/.test(value) || SINGLE_WORD_HEADERS.has(value.toLowerCase())); // no digits: `key-<hex>` is a credential
 }
 
 /** A Pipelines template reference such as `{{a.api_key}}` names a value; one holding a quoted literal does not. */
@@ -114,7 +142,7 @@ function shouldMask(value: unknown): boolean {
  */
 function isSecretEntry(name: string, value: unknown, context: NameContext): boolean {
   if (!isSecretName(name, context) || !shouldMask(value)) return false;
-  return !(normalizeName(name) === 'key' && typeof value === 'string' && looksLikeName(value.trim()));
+  return !(normalizeName(name) === 'key' && typeof value === 'string' && looksLikeHeaderName(value.trim()));
 }
 
 // ── Text patterns ───────────────────────────────────────────────────────────
@@ -128,18 +156,38 @@ const AUTH_SCHEMES = [...CREDENTIAL_SCHEMES, 'Basic', 'Token', 'Digest', 'Bot', 
 const UNQUOTED = String.raw`[^\s,;&}\])"'\\<={[][^\s,;&}\])"'\\<]*`;
 
 /**
+ * A name in inline text: a quoted name may contain spaces (`"Client Secret"`),
+ * and a bare one may start with `_`, a digit or dashes (`_token`,
+ * `--password`). It never starts inside a run of name characters, which also
+ * keeps the scan linear on long dotted strings.
+ */
+const INLINE_NAME = String.raw`(?<![\w.\-/])(?:(?<q>\\?["'])(?<qname>-*[A-Za-z0-9_][\w .\-]*)\k<q>|(?<name>-*[A-Za-z0-9_][\w.\-]*))`;
+/**
  * `name: value` or `name=value` anywhere in a line, e.g. `{"apikey": "..."}`,
  * `\"token\":\"...\"` or `sent with authorization=Token abc`. The lookbehind
  * keeps the separator before the name out of the match, so back-to-back
- * assignments are each seen.
+ * assignments are each seen. A quote that never closes (`apikey: "abc...`,
+ * as in truncated error text) runs to the end of the line.
  */
 const INLINE_ASSIGNMENT = new RegExp(
-  String.raw`(?<=^|[\s{,;(\["'])(?<q>\\?["']?)(?<name>[A-Za-z][\w.\-]*)\k<q>(?<sep>[ \t]*[:=][ \t]*)` +
-  String.raw`(?:(?<quoted>${QUOTED})|(?<bare>(?:(?:${AUTH_SCHEMES.join('|')})\s+)?${UNQUOTED}))`,
-  'gi'
+  String.raw`${INLINE_NAME}(?<sep>[ \t]*[:=][ \t]*)` +
+  String.raw`(?<value>(?<quoted>${QUOTED})|(?<open>\\?["'])(?<unterminated>[^\r\n]*)|(?<bare>(?:(?:${AUTH_SCHEMES.join('|')})\s+)?${UNQUOTED}))`,
+  'gid' // d: match indices, so the value's start is read, not inferred
 );
-/** A flat one-line object, e.g. `{"key":"X-API-Key","value":"..."}`. */
-const INLINE_OBJECT = /\{[^{}\r\n]*\}/g;
+/** A name followed by a list or object, `"apiKeys": [...]`: redactSecretContainers masks the whole bracketed span. */
+const CONTAINER_ASSIGNMENT = new RegExp(String.raw`${INLINE_NAME}[ \t]*[:=][ \t]*(?=[[{])`, 'g');
+/**
+ * A flat one-line object, e.g. `{"key":"X-API-Key","value":"..."}`. Quoted
+ * strings are stepped over whole, so a `{` or `}` inside a value does not end
+ * the object. Its alternatives each start with a different character, so it
+ * cannot backtrack exponentially; that is why it does not reuse QUOTED, whose
+ * `''` escape could split one quoted string two ways.
+ */
+const INLINE_OBJECT = /\{(?:\\"(?:(?!\\").)*\\"|\\[^"]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^{}"'\\\r\n])*\}/g;
+/** Brace to brace, for an object INLINE_OBJECT cannot read: one holding a stray apostrophe or an unclosed quote. */
+const INLINE_OBJECT_LOOSE = /\{[^{}\r\n]*\}/g;
+/** An XML element whose text may be a secret: `<password>...</password>`, `<ns:apiKey a="1">...</ns:apiKey>`. */
+const XML_ELEMENT = /<(?<tag>[A-Za-z_][\w.\-]*(?::[A-Za-z_][\w.\-]*)?)(?<attrs>\s[^<>]*)?>(?<text>[^<]*)<\/\k<tag>\s*>/g;
 /** A header written as a two-item list, e.g. `['X-API-Key', '...']`. */
 const INLINE_TUPLE = new RegExp(
   String.raw`\[\s*(?<q>\\?["'])(?<name>[A-Za-z][\w-]*)\k<q>\s*,\s*(?<quoted>${QUOTED})\s*\]`,
@@ -186,7 +234,7 @@ const TOKEN_SHAPES: Array<[RegExp, string]> = [
   [/(hook\.(?:[a-z0-9]+\.make\.com|integromat\.com)\/)[A-Za-z0-9]+/gi, `$1${REDACTED}`],
   [/(webhook\.office\.com\/webhookb2\/)[^\s"'<>]+/gi, `$1${REDACTED}`],
   [/(\/\/)[a-z0-9]+(\.m\.pipedream\.net)/gi, `$1${REDACTED}$2`],
-  [/(-----BEGIN [A-Z ]*PRIVATE KEY-----)[\s\S]*?(?:(-----END [A-Z ]*PRIVATE KEY-----)|$)/g, `$1${REDACTED}$2`],
+  [/(-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----)[\s\S]*?(?:(-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----)|$)/g, `$1${REDACTED}$2`], // PEM, PGP
 ];
 
 /** Base64 of `user:password` or a token has a digit, `+`, `/`, `=` or capitals after the first letter; a word does not. */
@@ -346,14 +394,16 @@ function redactLines(text: string): string {
     if (isPairNameProp(parsed.name)) {
       const j = findPairValueLine(bodies, i, parsed.col, parsed.dash);
       if (j >= 0) {
-        if (isSecretName(scalar, 'header')) maskFieldAt(bodies, j);
+        if (isSecretHeaderPair([scalar])) maskFieldAt(bodies, j);
         continue;
       }
     }
-    if (HEADERS_PROP.test(parsed.name) && (scalar === '' || /^[{[]$/.test(scalar))) {
+    if (isHeadersProp(parsed.name) && (scalar === '' || /^[{[]$/.test(scalar))) {
       headersCol = parsed.col;
       continue;
     }
+    // A list or object that runs onto later lines is redactSecretContainers' to mask, through its closing bracket.
+    if (/^[[{]/.test(scalar) && !findClosingBracket(scalar, 0).closed) continue;
     const nestedOnly = scalar === '' || !shouldMask(scalar);
     if (nestedOnly ? isSecretName(parsed.name, context) : isSecretEntry(parsed.name, scalar, context)) {
       i = maskFieldAt(bodies, i);
@@ -366,13 +416,10 @@ function redactLines(text: string): string {
 
 /** Mask the value of a header pair written as a flat one-line object. */
 function redactInlinePair(chunk: string): string {
-  const props = [...chunk.matchAll(INLINE_PROP)];
-  const isSecretPair = props.some((m) => {
-    const g = m.groups!;
-    const value = g.quoted !== undefined ? unquote(g.quoted) : g.bare!.trim();
-    return isPairNameProp(g.prop!) && isSecretName(value, 'header');
-  });
-  if (!isSecretPair) return chunk;
+  const names = [...chunk.matchAll(INLINE_PROP)]
+    .filter((m) => isPairNameProp(m.groups!.prop!))
+    .map((m) => (m.groups!.quoted !== undefined ? unquote(m.groups!.quoted) : m.groups!.bare!));
+  if (!isSecretHeaderPair(names)) return chunk;
   return chunk.replace(INLINE_PROP, (whole: string, ...args: unknown[]) => {
     const g = args[args.length - 1] as Record<string, string | undefined>;
     const value = g.quoted !== undefined ? unquote(g.quoted) : g.bare!;
@@ -382,37 +429,138 @@ function redactInlinePair(chunk: string): string {
   });
 }
 
-/** How many assignments nested inside one another's values are scanned before the rest is masked outright. */
-const MAX_INLINE_DEPTH = 16;
+/**
+ * Mask `name: value` / `name=value` assignments anywhere in a line. When the
+ * name is ordinary, scanning resumes right after its separator, so whatever
+ * its value holds is read as text in turn (`body: '{"apikey": "..."}'`,
+ * `Error: token=...`, `Error: apikey: "...`).
+ */
+function redactInlineAssignments(text: string): string {
+  const re = new RegExp(INLINE_ASSIGNMENT);
+  // Rescanning ordinary values is linear for real text; a crafted unbroken run
+  // such as `a:a:a:...` would make it quadratic, so past this budget the scan
+  // throws and redactSecretsInText masks the whole text instead.
+  const rescanBudget = 8 * text.length + 4096;
+  let rescanned = 0;
+  let out = '';
+  let last = 0;
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    const g = m.groups as Record<string, string | undefined>;
+    const name = g.qname ?? g.name!;
+    // The `d` flag gives match indices (ES2022); typed here because the test build targets ES2020's lib.
+    const valueStart = (m as RegExpExecArray & { indices: { groups: Record<string, [number, number]> } }).indices.groups.value[0];
+    const value = g.quoted !== undefined ? unquote(g.quoted) : g.open !== undefined ? g.unterminated! : g.bare!;
+    if (isSecretEntry(name, value, 'property')) {
+      const masked = g.quoted !== undefined ? `${quoteOf(g.quoted)}${REDACTED}${quoteOf(g.quoted)}` : `${g.open ?? ''}${REDACTED}`;
+      out += text.slice(last, valueStart) + masked;
+      last = re.lastIndex;
+      continue;
+    }
+    rescanned += re.lastIndex - valueStart;
+    if (rescanned > rescanBudget) throw new Error('inline scan budget exceeded');
+    re.lastIndex = valueStart; // read the value as text: it may hold assignments of its own
+  }
+  return out + text.slice(last);
+}
+
+/** The quote token opening a string at `i`: `\"`/`\'` (JSON inside JSON), `"` or `'`; null if none. */
+function quoteTokenAt(text: string, i: number): string | null {
+  if (text[i] === '\\' && (text[i + 1] === '"' || text[i + 1] === "'")) return text.slice(i, i + 2);
+  return text[i] === '"' || text[i] === "'" ? text[i] : null;
+}
 
 /**
- * Mask `name: value` / `name=value` assignments anywhere in a line. A value
- * under an ordinary name (`body: '{"apikey": "..."}'`, `Error: token=...`) is
- * scanned in turn, since the match has consumed it. Past MAX_INLINE_DEPTH
- * nested assignments (only crafted input such as `a:a:a:...` gets there) the
- * rest is masked rather than scanned, so the stack stays bounded.
+ * Where the bracket at `start` closes, stepping over quoted strings: `end` is
+ * just past the closing bracket when `closed`. Otherwise `end` is the end of
+ * the line (on one line, the default) or of the text (across lines), so an
+ * unclosed span is masked to there.
  */
-function redactInlineAssignments(text: string, depth = 0): string {
-  return text.replace(INLINE_ASSIGNMENT, (whole: string, ...args: unknown[]) => {
-    const g = args[args.length - 1] as Record<string, string | undefined>;
-    const prefix = `${g.q}${g.name}${g.q}${g.sep}`;
-    const raw = g.quoted ?? g.bare!;
-    const value = g.quoted !== undefined ? unquote(g.quoted) : g.bare!;
-    if (isSecretEntry(g.name!, value, 'property')) {
-      return prefix + (g.quoted !== undefined ? `${quoteOf(g.quoted)}${REDACTED}${quoteOf(g.quoted)}` : REDACTED);
+function findClosingBracket(text: string, start: number, acrossLines = false): { end: number; closed: boolean } {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (!acrossLines && (c === '\n' || c === '\r')) return { end: i, closed: false };
+    if (quote !== null) {
+      if (text.startsWith(quote, i)) {
+        i += quote.length - 1;
+        quote = null;
+      } else if (c === '\\') {
+        i++;
+      }
+      continue;
     }
-    if (depth >= MAX_INLINE_DEPTH) return prefix + (shouldMask(value) ? REDACTED : raw);
-    return prefix + redactInlineAssignments(raw, depth + 1);
-  });
+    const opening = quoteTokenAt(text, i);
+    if (opening !== null) {
+      quote = opening;
+      i += opening.length - 1;
+    } else if (c === '[' || c === '{') {
+      depth++;
+    } else if (c === ']' || c === '}') {
+      depth--;
+      if (depth === 0) return { end: i + 1, closed: true };
+    }
+  }
+  return { end: text.length, closed: false };
+}
+
+/** Mask each line of a multi-line list or object body, as under a secret YAML key, keeping its shape and line endings. */
+function maskBodyLines(body: string): string {
+  return body.split('\n').map((line) => {
+    const cr = line.endsWith('\r') ? '\r' : '';
+    return maskNestedLine(cr ? line.slice(0, -1) : line) + cr;
+  }).join('\n');
+}
+
+/**
+ * Mask the list or object written after a secret name, wherever the name sits
+ * in its line (`{"apiKeys": ["..."]}`). On one line the whole span becomes
+ * `<redacted>`. A span that runs onto later lines (pretty-printed JSON, or
+ * `["a",` continued below) has its lines masked one by one through the
+ * closing bracket, so it keeps its shape. A template reference
+ * (`{{a.token}}`) is left as it is.
+ */
+function redactSecretContainers(text: string): string {
+  let out = '';
+  let last = 0;
+  let lineEnd = text.indexOf('\n'); // matches come in order, so the next newline is found once per line, not per match
+  for (const m of text.matchAll(CONTAINER_ASSIGNMENT)) {
+    const start = m.index! + m[0].length;
+    if (start < last || !isSecretName(m.groups!.qname ?? m.groups!.name!)) continue; // start < last: inside a span already masked
+    if (lineEnd >= 0 && lineEnd < start) lineEnd = text.indexOf('\n', start);
+    const across = lineEnd >= 0 ? findClosingBracket(text, start, true) : null;
+    const endsLine = lineEnd >= 0 && /^[ \t]*\r?$/.test(text.slice(start + 1, lineEnd));
+    if (across && (across.closed ? across.end > lineEnd : endsLine)) {
+      const bodyEnd = across.closed ? across.end - 1 : across.end; // the closing bracket itself stays
+      out += text.slice(last, start + 1) + maskBodyLines(text.slice(start + 1, bodyEnd));
+      last = bodyEnd;
+      continue;
+    }
+    const { end } = findClosingBracket(text, start);
+    if (isTemplateReference(text.slice(start, end))) continue;
+    out += text.slice(last, start) + REDACTED;
+    last = end;
+  }
+  return out + text.slice(last);
+}
+
+/** Mask the text of an XML element named like a secret (`<password>...</password>`), keeping its tags. */
+function redactXmlElement(whole: string, ...args: unknown[]): string {
+  const g = args[args.length - 1] as Record<string, string | undefined>;
+  const localName = g.tag!.split(':').pop()!;
+  if (!isSecretEntry(localName, g.text, 'property')) return whole;
+  const textEnd = whole.lastIndexOf('</');
+  return `${whole.slice(0, textEnd - g.text!.length)}${REDACTED}${whole.slice(textEnd)}`;
 }
 
 /**
  * Mask secrets in free text: pipeline YAML, header blocks, embedded JSON
  * strings, URLs and error messages. The passes run in this order because:
  * whole lines first (they know where a YAML value ends and what is nested
- * under it); then one-line header pairs and assignments (which need the name
- * next to the value); then URL parts and shapes, which need no name and also
- * catch what the name-based passes cannot.
+ * under it); then one-line header pairs, lists and objects under secret
+ * names, and assignments (which need the name next to the value), and XML
+ * elements; then URL parts and shapes, which need no name and also catch what
+ * the name-based passes cannot.
  *
  * Fails closed: if any pass throws on unexpected input, the whole text is
  * returned as `<redacted>`, never unmasked and never as an error that would
@@ -429,14 +577,16 @@ export function redactSecretsInText(text: string): string {
 
 function applyTextPasses(text: string): string {
   let out = redactLines(text);
-  out = out.replace(INLINE_OBJECT, redactInlinePair);
+  out = out.replace(INLINE_OBJECT, redactInlinePair).replace(INLINE_OBJECT_LOOSE, redactInlinePair);
   out = out.replace(INLINE_TUPLE, (whole: string, ...args: unknown[]) => {
     const g = args[args.length - 1] as Record<string, string>;
     if (!isSecretName(g.name, 'header') || !shouldMask(unquote(g.quoted))) return whole;
     const at = whole.lastIndexOf(g.quoted); // the value is the list's second item
     return `${whole.slice(0, at)}${quoteOf(g.quoted)}${REDACTED}${quoteOf(g.quoted)}${whole.slice(at + g.quoted.length)}`;
   });
+  out = redactSecretContainers(out);
   out = redactInlineAssignments(out);
+  out = out.replace(XML_ELEMENT, redactXmlElement);
   out = out.replace(QUERY_PARAM, (whole: string, sep: string, name: string, value: string) =>
     isSecretName(decodeSafe(name), 'query') && shouldMask(decodeSafe(value)) ? `${sep}${name}=${REDACTED}` : whole
   );
@@ -467,14 +617,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The header name of a `{key|name|label...: "X-API-Key", value: ...}` pair, if `obj` is one. */
-function pairHeaderName(obj: Record<string, unknown>): string | null {
+/** The name values of a `{key|name|label...: "X-API-Key", value: ...}` pair (all of them), or null if `obj` is not one. */
+function pairNames(obj: Record<string, unknown>): string[] | null {
   const keys = Object.keys(obj);
   if (!keys.some(isPairValueProp)) return null;
-  for (const k of keys) {
-    if (isPairNameProp(k) && typeof obj[k] === 'string') return obj[k] as string;
-  }
-  return null;
+  const names = keys.filter((k) => isPairNameProp(k) && typeof obj[k] === 'string').map((k) => obj[k] as string);
+  return names.length > 0 ? names : null;
 }
 
 /** `["X-API-Key", "<value>"]`: a header written as a two-item list. */
@@ -491,12 +639,12 @@ function redactObject(obj: Record<string, unknown>, ctx: WalkContext): Record<st
     }
     return out;
   }
-  const pairName = pairHeaderName(obj);
-  const isSecretPair = pairName !== null && isSecretName(pairName, 'header');
+  const names = pairNames(obj);
+  const isSecretPair = names !== null && isSecretHeaderPair(names);
   const context: NameContext = ctx.inHeaders ? 'header' : 'property';
   for (const [k, v] of Object.entries(obj)) {
-    const childCtx: WalkContext = { inHeaders: HEADERS_PROP.test(k), underSecret: false };
-    if (pairName !== null && isPairNameProp(k)) {
+    const childCtx: WalkContext = { inHeaders: isHeadersProp(k), underSecret: false };
+    if (names !== null && isPairNameProp(k)) {
       out[k] = v; // the header's name stays readable
     } else if (isSecretPair && isPairValueProp(k)) {
       out[k] = redactValue(v, { ...childCtx, underSecret: true });

@@ -396,9 +396,135 @@ describe('harder shapes', () => {
     const started = Date.now();
     redactSecretsInText('a.'.repeat(50_000));
     redactSecretsInText(`{key: ${' '.repeat(50_000)}x}`);
-    const chained = redactSecretsInText(`${'a:'.repeat(5_000)}${FAKE_KEY}`);
+    const chained = redactSecretsInText(`${'a:'.repeat(5_000)}token: ${FAKE_KEY}`);
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(chained).not.toContain(FAKE_KEY);
+  });
+});
+
+// ─── Review fixes ───────────────────────────────────────────────────────────
+
+describe('review fixes', () => {
+  it('masks a header pair whatever order its name properties come in', () => {
+    expect(redactSecrets({ name: 'Foo', key: 'X-API-Key', value: FAKE_KEY }))
+      .toEqual({ name: 'Foo', key: 'X-API-Key', value: REDACTED });
+    expect(redactSecrets({ key: 'X-API-Key', name: 'Foo', value: FAKE_KEY }))
+      .toEqual({ key: 'X-API-Key', name: 'Foo', value: REDACTED });
+    expect(redactSecretsInText(`{"name":"Foo","key":"X-API-Key","value":"${FAKE_KEY}"}`))
+      .toBe(`{"name":"Foo","key":"X-API-Key","value":"${REDACTED}"}`);
+    expect(redactSecretsInText(`- name: Foo\n  key: X-API-Key\n  value: ${FAKE_KEY}`))
+      .toBe(`- name: Foo\n  key: X-API-Key\n  value: ${REDACTED}`);
+  });
+
+  it('masks a pair value holding a brace', () => {
+    expect(redactSecretsInText(`{"key":"X-API-Key","value":"p{ss${FAKE_PASSWORD}"}`))
+      .toBe(`{"key":"X-API-Key","value":"${REDACTED}"}`);
+    expect(redactSecretsInText(`{"key":"X-API-Key","value":"ab}${FAKE_PASSWORD}"}`))
+      .toBe(`{"key":"X-API-Key","value":"${REDACTED}"}`);
+  });
+
+  it('treats short credential words at the end of a name as secrets', () => {
+    expect(redactSecrets({ smtp_pass: FAKE_PASSWORD, db_pass: FAKE_PASSWORD, userPin: '1234', dbCred: FAKE_TOKEN }))
+      .toEqual({ smtp_pass: REDACTED, db_pass: REDACTED, userPin: REDACTED, dbCred: REDACTED });
+    expect(redactSecretsInText(`smtp_pass: ${FAKE_PASSWORD}`)).toBe(`smtp_pass: ${REDACTED}`);
+    expect(isSecretName('user_pswd')).toBe(true);
+    expect(isSecretName('pin_length')).toBe(false);
+  });
+
+  it('masks a list or object written inline after a secret name, also inside a JSON body', () => {
+    expect(redactSecretsInText(`{"apiKeys": ["${FAKE_KEY}"], "n": 1}`)).toBe(`{"apiKeys": ${REDACTED}, "n": 1}`);
+    expect(redactSecretsInText(`{"x":1,"auth":{"type":"basic","value":"${FAKE_PASSWORD}"}}`))
+      .toBe(`{"x":1,"auth":${REDACTED}}`);
+    expect(redactSecrets({ body: `{"x":1,"apiKeys":["${FAKE_KEY}"]}` })).toEqual({ body: `{"x":1,"apiKeys":${REDACTED}}` });
+    expect(redactSecretsInText(`truncated: {"token": ["${FAKE_TOKEN}`)).toBe(`truncated: {"token": ${REDACTED}`);
+  });
+
+  it('keeps a bare key only when it holds a header name', () => {
+    expect(redactSecrets({ key: 'Abcdefghijkl' })).toEqual({ key: REDACTED });
+    expect(redactSecretsInText('key: Abcdefghijkl')).toBe(`key: ${REDACTED}`);
+    expect(redactSecretsInText('key: X-API-Key')).toBe('key: X-API-Key');
+    expect(redactSecretsInText(`{"key":"Authorization","value":"${FAKE_TOKEN}"}`))
+      .toBe(`{"key":"Authorization","value":"${REDACTED}"}`);
+  });
+
+  it('masks a value whose quote never closes', () => {
+    expect(redactSecretsInText(`Error: apikey: "${FAKE_KEY}`)).toBe(`Error: apikey: "${REDACTED}`);
+    expect(redactSecretsInText(`note: 'unclosed and harmless`)).toBe(`note: 'unclosed and harmless`);
+  });
+
+  it('reads names starting with _ or dashes, and quoted names with spaces', () => {
+    expect(redactSecretsInText(`{"_token":"${FAKE_TOKEN}"}`)).toBe(`{"_token":"${REDACTED}"}`);
+    expect(redactSecretsInText(`{"Client Secret":"${FAKE_TOKEN}"}`)).toBe(`{"Client Secret":"${REDACTED}"}`);
+    expect(redactSecretsInText(`run --password=${FAKE_PASSWORD} now`)).toBe(`run --password=${REDACTED} now`);
+  });
+
+  it('masks PGP private key blocks and secret XML elements', () => {
+    expect(redactSecretsInText(`-----BEGIN PGP PRIVATE KEY BLOCK-----\n${FAKE_KEY}\n-----END PGP PRIVATE KEY BLOCK-----`))
+      .toBe(`-----BEGIN PGP PRIVATE KEY BLOCK-----${REDACTED}-----END PGP PRIVATE KEY BLOCK-----`);
+    expect(redactSecretsInText(`<qdbapi><password>${FAKE_PASSWORD}</password><udata>x</udata></qdbapi>`))
+      .toBe(`<qdbapi><password>${REDACTED}</password><udata>x</udata></qdbapi>`);
+    expect(redactSecretsInText(`<ns:apiKey a="1">${FAKE_KEY}</ns:apiKey>`)).toBe(`<ns:apiKey a="1">${REDACTED}</ns:apiKey>`);
+  });
+
+  it('masks a bare key holding a digit-bearing credential such as key-<hex>', () => {
+    // Built at run time so GitHub's secret scanning does not take the made-up value for a real Mailgun key.
+    const mailgunShaped = ['key', '0123456789abcdef'.repeat(2)].join('-');
+    expect(redactSecrets({ key: mailgunShaped })).toEqual({ key: REDACTED });
+  });
+
+  it('still reads a flat object that holds a stray apostrophe or an unclosed quote', () => {
+    expect(redactSecretsInText(`{key: X-API-Key, value: ${FAKE_KEY}, note: don't}`))
+      .toBe(`{key: X-API-Key, value: ${REDACTED}, note: don't}`);
+  });
+
+  it('masks a multi-line list after a secret name that is not at the start of its line, keeping its shape', () => {
+    const text = `{"n": 1, "apiKeys": [\n  "${FAKE_KEY}",\n  "${FAKE_TOKEN}"\n], "m": 2}`;
+    expect(redactSecretsInText(text)).toBe(`{"n": 1, "apiKeys": [\n  "${REDACTED}",\n  "${REDACTED}"\n], "m": 2}`);
+  });
+
+  it('masks a list that starts on the name line and continues on the next lines', () => {
+    expect(redactSecretsInText(`{"apiKeys": ["${FAKE_KEY}",\n"${FAKE_TOKEN}"], "n": 1}`))
+      .toBe(`{"apiKeys": ["${REDACTED}",\n"${REDACTED}"], "n": 1}`);
+    expect(redactSecretsInText(`"apiKeys": ["${FAKE_KEY}",\n"${FAKE_TOKEN}"]\nnext: kept`))
+      .toBe(`"apiKeys": ["${REDACTED}",\n"${REDACTED}"]\nnext: kept`);
+  });
+
+  it('masks a one-line list whose items follow a long run of spaces', () => {
+    expect(redactSecretsInText(`{"apiKeys": [${' '.repeat(70)}"${FAKE_KEY}"]}`)).toBe(`{"apiKeys": ${REDACTED}}`);
+  });
+
+  it('masks a list in escaped JSON without swallowing the rest of the text', () => {
+    expect(redactSecretsInText(`{\\"apiKeys\\":[\\"${FAKE_KEY}\\"],\\"n\\":1}`)).toBe(`{\\"apiKeys\\":${REDACTED},\\"n\\":1}`);
+  });
+
+  it('does not read a URL host as a name, so ports and paths stay readable', () => {
+    expect(redactSecretsInText('https://auth-service:8080/x')).toBe('https://auth-service:8080/x');
+  });
+
+  it('reads a quoted name that starts with dashes', () => {
+    expect(redactSecretsInText(`{"--password": "${FAKE_PASSWORD}"}`)).toBe(`{"--password": "${REDACTED}"}`);
+  });
+
+  it('treats names ending in sid as secrets', () => {
+    expect(isSecretName('accountSid')).toBe(true);
+    expect(isSecretName('connect.sid')).toBe(true);
+    expect(isSecretName('userId')).toBe(false);
+  });
+
+  it('keeps a header name held in an XML key element', () => {
+    expect(redactSecretsInText('<key>X-API-Key</key>')).toBe('<key>X-API-Key</key>');
+  });
+
+  it('masks a crafted unbroken a:a:a... line instead of scanning it quadratically', () => {
+    const started = Date.now();
+    const out = redactSecretsInText(`${'a:'.repeat(50_000)}${FAKE_KEY}`);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(out).not.toContain(FAKE_KEY);
+  });
+
+  it('recognises headers properties by their normalised name', () => {
+    expect(redactSecrets({ request_headers: { Key: FAKE_KEY } })).toEqual({ request_headers: { Key: REDACTED } });
+    expect(redactSecrets({ 'HEADERS-': { Key: FAKE_KEY } })).toEqual({ 'HEADERS-': { Key: REDACTED } });
   });
 });
 
